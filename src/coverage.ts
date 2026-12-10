@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import type { UploadCoverageReportsBody } from "./operations.js";
+import type { components } from "./schema.js";
 
 export interface CoverageFile {
   /** Path to the report on disk, absolute or relative to `root`. */
@@ -24,6 +25,71 @@ const MAX_BODY_BYTES = 30 * 1024 * 1024;
 // Keeps a byte-order mark and refuses invalid UTF-8, so content stays the report text as written.
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+export type CoverageFormat = "LCOV" | "COBERTURA" | "JACOCO" | "GO_PROFILE";
+
+export interface CoverageReportProblem {
+  /** True when the server refuses the report, so `uploadCoverageFiles` refuses it before sending. */
+  refused: boolean;
+  /** Names the report and the reason. */
+  message: string;
+}
+
+export interface CoverageReportCheck {
+  name: string;
+  /** The format the content most likely is, or null when no signature matches. The server decides the format it reads. */
+  format: CoverageFormat | null;
+  problem: CoverageReportProblem | null;
+}
+
+const xmlRoot =
+  /^(?:\s|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE(?:"[^"]*"|'[^']*'|\[[\s\S]*?\]|[^"'[\]>])*>)*<([A-Za-z_][\w.:-]*)/;
+
+function detectFormat(text: string): CoverageFormat | null {
+  if (/^mode: (?:set|count|atomic)\r?(?:\n|$)/.test(text)) return "GO_PROFILE";
+  const root = xmlRoot.exec(text)?.[1];
+  if (root === "coverage") return "COBERTURA";
+  if (root === "report") return "JACOCO";
+  if (/^(?:TN|SF):/.test(text.trimStart()) && /^end_of_record\r?$/m.test(text))
+    return "LCOV";
+  return null;
+}
+
+function entityRefusal(text: string): string | null {
+  if (!text.trimStart().startsWith("<")) return null;
+  if (text.includes("<!ENTITY")) return "declares an XML entity";
+  if (text.includes("<!DOCTYPE")) return "has a DOCTYPE declaration";
+  return null;
+}
+
+/**
+ * Reports the likely format of each coverage report from its content, without
+ * sending anything. An XML report with a DOCTYPE or entity declaration, which
+ * the server refuses, has a refused problem. A report that matches no format
+ * signature has a null format and a problem that is not refused, since the
+ * server may still read it.
+ */
+export function checkCoverageReports(
+  reports: readonly components["schemas"]["UploadedReport"][],
+): CoverageReportCheck[] {
+  return reports.map(({ name, content }) => {
+    const text = content.startsWith("\uFEFF") ? content.slice(1) : content;
+    const format = detectFormat(text);
+    const refusal = entityRefusal(text);
+    let problem: CoverageReportProblem | null = null;
+    if (refusal !== null)
+      problem = {
+        refused: true,
+        message: `coverage report ${name} ${refusal}, and the server refuses an XML report that declares or references an entity`,
+      };
+    else if (format === null)
+      problem = {
+        refused: false,
+        message: `coverage report ${name} is not recognizably LCOV, Cobertura XML, JaCoCo XML or a Go cover profile`,
+      };
+    return { name, format, problem };
+  });
+}
+
 function reportName(name: string): string {
   const segments = name.split("/");
   if (
@@ -43,7 +109,8 @@ function reportName(name: string): string {
 /**
  * Reads coverage reports from disk into an upload body, refusing locally what
  * the server would refuse: a malformed commit SHA, a report count outside
- * 1 to 50, invalid or duplicate names, non-UTF-8 content, or a body over 30 MiB.
+ * 1 to 50, invalid or duplicate names, non-UTF-8 content, an XML report with
+ * a DOCTYPE or entity declaration, or a body over 30 MiB.
  */
 export async function readCoverageFiles(
   upload: CoverageFilesUpload,
@@ -84,6 +151,8 @@ export async function readCoverageFiles(
     }
     reports.push({ name: file.name, content });
   }
+  for (const { problem } of checkCoverageReports(reports))
+    if (problem?.refused) throw new TypeError(problem.message);
   const body = { tested_sha: upload.tested_sha, reports };
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES)
     throw new TypeError("coverage reports exceed the 30 MiB upload limit");

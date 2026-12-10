@@ -88,7 +88,18 @@ const report = await client.uploadCoverageFiles(
 );
 ```
 
-The helper validates the commit SHA, the count of 1 to 50 reports, unique report names, UTF-8 content, and the 30 MiB body limit before sending a request. Each name must be a relative path with nonempty components. The helper refuses `.` and `..` components, backslashes, NUL characters, and a colon in the first component on every host. Invalid input raises a `TypeError`. File system errors such as a missing report retain their original error codes.
+The helper validates the commit SHA, the count of 1 to 50 reports, unique report names, UTF-8 content, and the 30 MiB body limit before sending a request. Each name must be a relative path with nonempty components. The helper refuses `.` and `..` components, backslashes, NUL characters, and a colon in the first component on every host. Invalid input raises a `TypeError`. File system errors such as a missing report retain their original error codes. The server refuses an XML report that declares or references an entity, so the helper also refuses an XML report with a DOCTYPE or entity declaration, naming the report, before sending anything.
+
+The server names the format it read each report as only in the receipt's `formats` field. To see the likely format before uploading, without a token, call `checkCoverageReports`. It returns each report's `name`, its `format` (`"LCOV"`, `"COBERTURA"`, `"JACOCO"`, `"GO_PROFILE"`, or `null` when no signature matches) and a `problem`. Detection reads the content, not the name: a Go `mode:` first line, LCOV records, or an XML root of `<coverage>` for Cobertura or `<report>` for JaCoCo. It is a content check, not the server's parser, so the receipt's `formats` stays authoritative. A problem with `refused: true` is an entity or DOCTYPE declaration that `uploadCoverageFiles` refuses. A `null` format comes with a problem that is not refused, because the server may still read the report.
+
+```typescript
+import { checkCoverageReports } from "@proofline/sdk";
+
+const [check] = checkCoverageReports([
+  { name: "build/jacoco.xml", content: await readFile("build/jacoco.xml", "utf8") },
+]);
+console.log(check.format ?? "unrecognized", check.problem?.message ?? "");
+```
 
 Send 1 to 50 LCOV, Cobertura XML, JaCoCo XML, or Go cover reports in a JSON body of at most 30 MiB. Each report name must be a unique relative path, and content must be the original report text. Repeating an identical upload returns the existing report with `created: false`. An upload receipt records evidence; it does not indicate that a coverage check is met.
 
